@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 
 STAGES = ("received", "params", "ticket", "replay", "accept")
-SAFE_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 PARAM_KEYS = {"max_early_data_size", "max_udp_payload", "origins", "retry_required"}
 TICKET_KEYS = {"nonce", "issued_at", "lifetime", "ticket_age_add", "max_early_data", "alpn", "server_name", "origin"}
 REQUEST_KEYS = {"method", "path", "body_bytes", "early_data_bytes", "alpn", "server_name", "origin"}
@@ -49,7 +49,7 @@ def parse_params(doc):
     if not isinstance(doc, dict) or set(doc) != PARAM_KEYS:
         raise ValueError("parameters carry the four expected fields")
     size = doc["max_early_data_size"]
-    if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size:
+    if not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= 65536:
         raise ValueError("max_early_data_size runs from zero to sixty five thousand five hundred and thirty six")
     payload = doc["max_udp_payload"]
     if not isinstance(payload, int) or isinstance(payload, bool) or not 1200 <= payload <= 65527:
@@ -78,7 +78,7 @@ def parse_ticket(doc):
     if not isinstance(doc, dict) or set(doc) != TICKET_KEYS:
         raise ValueError("a ticket carries the eight expected fields")
     nonce = doc["nonce"]
-    if not isinstance(nonce, str) or len(nonce) < 32:
+    if not isinstance(nonce, str) or len(nonce) != 32:
         raise ValueError("ticket nonces are sixteen bytes of hex")
     if any(char not in _HEX for char in nonce):
         raise ValueError("ticket nonces are lowercase hex")
@@ -154,7 +154,7 @@ def check_ticket(ticket, now):
         raise ValueError("now is an integer clock reading")
     if ticket["issued_at"] > now:
         return {"valid": False, "reason": "ticket issued in the future"}
-    if now - ticket["issued_at"] >= ticket["lifetime"]:
+    if now - ticket["issued_at"] > ticket["lifetime"]:
         return {"valid": False, "reason": "ticket expired"}
     return {"valid": True, "reason": "fresh"}
 
@@ -170,22 +170,29 @@ def replay_accept(cache, nonce, now, window):
     if not isinstance(window, int) or isinstance(window, bool) or not 1 <= window <= 86400:
         raise ValueError("the replay window runs from one second to one day")
     last = cache.get(nonce)
-    if last is not None and now - last <= window:
+    if last is not None and now - last < window:
         return {"replayed": True, "cache": dict(cache)}
-    updated = cache
+    updated = dict(cache)
     updated[nonce] = now
     return {"replayed": False, "cache": updated}
 
 
 def _screen(params, ticket, request, now):
     """Return the first screening reason or None when every check passes."""
+    if params["max_early_data_size"] == 0:
+        return "early data disabled"
     if not check_method(request["method"]):
         return "unsafe method"
     if request["alpn"] != ticket["alpn"]:
         return "alpn mismatch"
     if request["server_name"] != ticket["server_name"]:
         return "server name mismatch"
-    if request["early_data_bytes"] > params["max_early_data_size"]:
+    if request["origin"] not in params["origins"]:
+        return "origin not allowed"
+    if request["origin"] != ticket["origin"]:
+        return "origin mismatch"
+    cap = min(params["max_early_data_size"], ticket["max_early_data"])
+    if request["early_data_bytes"] > cap:
         return "too much early data"
     freshness = check_ticket(ticket, now)
     if not freshness["valid"]:
@@ -233,7 +240,7 @@ def advance_early(session, stage):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("early stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "params":
